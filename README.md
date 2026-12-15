@@ -57,6 +57,50 @@ python3 -m unittest discover -s tests -v
 - [ ] Azure DevOps CI/CD pipeline
 - [ ] Advanced application monitoring
 
+
+## Container Registry
+
+The DeployGuard application is published to GitHub Container Registry with support for AMD64 and ARM64 architectures.
+
+Image: ghcr.io/kvngmuhy94/deployguard:1.0.0
+
+## Docker Deployment
+
+```bash
+docker pull ghcr.io/kvngmuhy94/deployguard:1.0.0
+docker run -d -p 8080:8080 ghcr.io/kvngmuhy94/deployguard:1.0.0
+```
+
+## Container Security
+
+- Lightweight Python base image.
+- Non-root container execution.
+- Automated container health checks.
+- Docker build context optimisation.
+
+
+
+## Kubernetes Deployment
+
+DeployGuard runs on Kubernetes using a dedicated namespace and three application replicas.
+
+### Implemented Features
+
+- Declarative Kubernetes deployment
+- ClusterIP service
+- Horizontal scaling
+- Automated pod recovery
+- Rolling updates and rollbacks
+- Liveness and readiness probes
+- CPU and memory resource limits
+- Restricted container security context
+- Multi-platform container images
+
+### Troubleshooting Experience
+
+Diagnosed and resolved ImagePullBackOff during deployment, restoring successful container image retrieval and pod availability.
+
+
 ## Author
 
 Amos Agboola

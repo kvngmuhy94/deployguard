@@ -1,0 +1,17 @@
+.git
+.gitignore
+__pycache__/
+**/__pycache__/
+*.pyc
+.env
+*.pem
+*.key
+.venv/
+venv/
+tests/
+terraform/
+k8s/
+scripts/
+README.md
+azure-pipelines.yml
+.DS_Store

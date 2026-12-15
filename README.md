@@ -101,6 +101,33 @@ DeployGuard runs on Kubernetes using a dedicated namespace and three application
 Diagnosed and resolved ImagePullBackOff during deployment, restoring successful container image retrieval and pod availability.
 
 
+
+## Infrastructure as Code
+
+Terraform configurations define AWS infrastructure in the London region (eu-west-2).
+
+### Infrastructure Components
+
+- Virtual Private Cloud (VPC)
+- Two availability zone subnets
+- Internet gateway and route tables
+- Amazon EKS cluster
+- Managed EC2 worker nodes
+- Amazon ECR container registry
+- IAM roles and policies
+- Restricted Kubernetes API access
+
+### Terraform Validation Results
+
+- Configuration validation: Successful
+- Resources planned for creation: 16
+- Resources modified: 0
+- Resources destroyed: 0
+
+Infrastructure has been validated and planned.
+Live AWS provisioning is pending to avoid unnecessary costs.
+
+
 ## Author
 
 Amos Agboola

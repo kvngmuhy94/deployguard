@@ -74,3 +74,21 @@ stages:
 
               echo "All smoke tests passed!"
             displayName: 'Container smoke testing'
+
+          - bash: |
+              set -e
+
+              scan_dir=$(mktemp -d)
+              trap 'rm -rf "$scan_dir"' EXIT
+
+              docker save $(imageName):$(imageTag) -o "$scan_dir/image.tar"
+
+              docker run --rm \
+                -v "$scan_dir:/scan:ro" \
+                aquasec/trivy:0.77.0 image \
+                --input /scan/image.tar \
+                --scanners vuln \
+                --severity HIGH,CRITICAL \
+                --exit-code 1 \
+                --timeout 10m
+            displayName: 'Trivy container security scan'

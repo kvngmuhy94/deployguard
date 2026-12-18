@@ -92,3 +92,31 @@ stages:
                 --exit-code 1 \
                 --timeout 10m
             displayName: 'Trivy container security scan'
+
+  - stage: Infrastructure
+    displayName: 'Terraform Validation'
+    dependsOn: Test
+    jobs:
+      - job: TerraformValidation
+        steps:
+          - bash: |
+              set -e
+
+              docker run --rm \
+                -v "$PWD/terraform:/workspace" \
+                -w /workspace \
+                hashicorp/terraform:1.17.3 \
+                fmt -check -recursive
+
+              docker run --rm \
+                -v "$PWD/terraform:/workspace" \
+                -w /workspace \
+                hashicorp/terraform:1.17.3 \
+                init -backend=false -input=false
+
+              docker run --rm \
+                -v "$PWD/terraform:/workspace" \
+                -w /workspace \
+                hashicorp/terraform:1.17.3 \
+                validate
+            displayName: 'Validate Terraform infrastructure'

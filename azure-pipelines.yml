@@ -42,6 +42,7 @@ stages:
               docker images
             displayName: 'Build Docker image'
 
+          -
           - bash: |
               set -e
 
@@ -50,9 +51,28 @@ stages:
                 -p 127.0.0.1:8080:8080 \
                 $(imageName):$(imageTag)
 
-              trap 'docker rm -f deployguard-test' EXIT
+              cleanup() {
+                docker logs deployguard-test || true
+                docker rm -f deployguard-test || true
+              }
 
-              curl --fail --retry 10 --retry-connrefused --retry-delay 2 http://localhost:8080/healthz
-              curl --fail http://localhost:8080/readyz
-              curl --fail http://localhost:8080/metrics
+              trap cleanup EXIT
+
+              echo "Waiting for application startup..."
+
+              curl --fail --silent --show-error \
+                --retry 15 \
+                --retry-all-errors \
+                --retry-delay 2 \
+                --max-time 5 \
+                http://127.0.0.1:8080/healthz
+
+              echo "Testing readiness endpoint..."
+              curl --fail --max-time 5 http://127.0.0.1:8080/readyz
+
+              echo "Testing metrics endpoint..."
+              curl --fail --max-time 5 http://127.0.0.1:8080/metrics
+
+              echo "All smoke tests passed!"
+
             displayName: 'Container smoke testing'

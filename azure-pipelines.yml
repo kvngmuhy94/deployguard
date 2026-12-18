@@ -38,7 +38,7 @@ stages:
       - job: DockerBuild
         steps:
           - script: |
-              docker build -t $(imageName):$(imageTag) .
+              docker build --pull --no-cache -t $(imageName):$(imageTag) .
               docker images
             displayName: 'Build Docker image'
 

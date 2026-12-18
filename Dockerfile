@@ -2,6 +2,12 @@
 # Use a lightweight Python base image
 FROM python:3.12-slim
 
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+LABEL org.opencontainers.image.source="https://github.com/kvngmuhy94/deployguard"
+
 # Set the working directory
 WORKDIR /app
 

@@ -1,0 +1,58 @@
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  imageName: 'deployguard'
+  imageTag: '$(Build.BuildId)'
+
+stages:
+  - stage: Test
+    displayName: 'Application Testing'
+    jobs:
+      - job: PythonTests
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.12'
+            displayName: 'Configure Python'
+
+          - script: |
+              python -m unittest discover -s tests -v
+            displayName: 'Run automated tests'
+
+  - stage: Build
+    displayName: 'Docker Build'
+    dependsOn: Test
+    jobs:
+      - job: DockerBuild
+        steps:
+          - script: |
+              docker build -t $(imageName):$(imageTag) .
+              docker images
+            displayName: 'Build Docker image'
+
+          - bash: |
+              set -e
+
+              docker run -d \
+                --name deployguard-test \
+                -p 127.0.0.1:8080:8080 \
+                $(imageName):$(imageTag)
+
+              trap 'docker rm -f deployguard-test' EXIT
+
+              curl --fail --retry 10 --retry-connrefused --retry-delay 2 http://localhost:8080/healthz
+              curl --fail http://localhost:8080/readyz
+              curl --fail http://localhost:8080/metrics
+            displayName: 'Container smoke testing'

@@ -42,7 +42,6 @@ stages:
               docker images
             displayName: 'Build Docker image'
 
-          -
           - bash: |
               set -e
 
@@ -74,5 +73,4 @@ stages:
               curl --fail --max-time 5 http://127.0.0.1:8080/metrics
 
               echo "All smoke tests passed!"
-
             displayName: 'Container smoke testing'

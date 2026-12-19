@@ -104,6 +104,42 @@ stages:
               awsSubCommand: 'get-caller-identity'
 
 
+          - task: AWSShellScript@1
+            displayName: 'Publish Docker image to Amazon ECR'
+            condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+            inputs:
+              awsCredentials: 'deployguard-aws-oidc'
+              regionName: 'eu-west-2'
+              scriptType: 'inline'
+              inlineScript: |
+                set -euo pipefail
+
+                REGISTRY="676206908382.dkr.ecr.eu-west-2.amazonaws.com"
+                IMAGE_URI="$REGISTRY/$(imageName):$(imageTag)"
+
+                echo "Authenticating with Amazon ECR..."
+
+                aws ecr get-login-password --region eu-west-2 \
+                  | docker login --username AWS --password-stdin "$REGISTRY"
+
+                trap 'docker logout "$REGISTRY"' EXIT
+
+                echo "Tagging Docker image..."
+                docker tag "$(imageName):$(imageTag)" "$IMAGE_URI"
+
+                echo "Publishing Docker image..."
+                docker push "$IMAGE_URI"
+
+                echo "Verifying published image..."
+                aws ecr describe-images \
+                  --repository-name "$(imageName)" \
+                  --image-ids imageTag="$(imageTag)" \
+                  --region eu-west-2
+
+                echo "Image successfully published: $IMAGE_URI"
+
+
+
   - stage: Infrastructure
     displayName: 'Terraform Validation'
     dependsOn: Test

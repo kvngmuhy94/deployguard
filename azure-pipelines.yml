@@ -167,3 +167,28 @@ stages:
                 hashicorp/terraform:1.17.3 \
                 validate
             displayName: 'Validate Terraform infrastructure'
+  - stage: EKSAuthentication
+    displayName: 'EKS Authentication Verification'
+    dependsOn:
+      - Build
+      - Infrastructure
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: VerifyEKSIdentity
+        steps:
+          - task: AWSShellScript@1
+            displayName: 'Verify EKS OIDC deployment role'
+            inputs:
+              awsCredentials: 'deployguard-eks-oidc'
+              regionName: 'eu-west-2'
+              scriptType: 'inline'
+              inlineScript: |
+                set -euo pipefail
+
+                aws sts get-caller-identity
+
+                aws eks describe-cluster \
+                  --name deployguard-cluster \
+                  --region eu-west-2 \
+                  --query 'cluster.{Name:name,Status:status}' \
+                  --output table

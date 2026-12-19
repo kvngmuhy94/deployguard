@@ -93,6 +93,17 @@ stages:
                 --timeout 10m
             displayName: 'Trivy container security scan'
 
+
+          - task: AWSCLI@1
+            displayName: 'Verify AWS OIDC authentication'
+            condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+            inputs:
+              awsCredentials: 'deployguard-aws-oidc'
+              regionName: 'eu-west-2'
+              awsCommand: 'sts'
+              awsSubCommand: 'get-caller-identity'
+
+
   - stage: Infrastructure
     displayName: 'Terraform Validation'
     dependsOn: Test

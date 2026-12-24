@@ -174,10 +174,18 @@ stages:
       - Infrastructure
     condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
     jobs:
+
       - job: VerifyEKSIdentity
+        displayName: 'Verify EKS from self-hosted agent'
+
+        pool:
+          name: 'DeployGuard-EKS-Agents'
+
         steps:
+          - checkout: none
+
           - task: AWSShellScript@1
-            displayName: 'Verify EKS OIDC deployment role'
+            displayName: 'Verify EKS OIDC and Kubernetes RBAC'
             inputs:
               awsCredentials: 'deployguard-eks-oidc'
               regionName: 'eu-west-2'
@@ -185,10 +193,90 @@ stages:
               inlineScript: |
                 set -euo pipefail
 
-                aws sts get-caller-identity
+                export PATH="/snap/bin:/usr/local/bin:$PATH"
+                export AWS_EC2_METADATA_DISABLED=true
+                export AWS_PAGER=""
+
+                echo "=== Agent environment ==="
+                whoami
+                hostname
+                aws --version
+                kubectl version --client
+
+                echo "=== Verify AWS OIDC identity ==="
+
+                CALLER_ARN=$(aws sts get-caller-identity \
+                  --query Arn \
+                  --output text)
+
+                echo "$CALLER_ARN"
+
+                case "$CALLER_ARN" in
+                  arn:aws:sts::676206908382:assumed-role/DeployGuardAzureDevOpsEKSRole/*)
+                    echo "Correct deployment role verified"
+                    ;;
+                  *)
+                    echo "ERROR: Unexpected AWS identity"
+                    exit 1
+                    ;;
+                esac
+
+                echo "=== Verify EKS cluster ==="
 
                 aws eks describe-cluster \
                   --name deployguard-cluster \
                   --region eu-west-2 \
-                  --query 'cluster.{Name:name,Status:status}' \
+                  --query 'cluster.{Name:name,Status:status,Version:version}' \
                   --output table
+
+                echo "=== Configure temporary Kubernetes access ==="
+
+                umask 077
+                KUBE_DIR=$(mktemp -d)
+                export KUBECONFIG="$KUBE_DIR/config"
+
+                trap 'rm -rf -- "$KUBE_DIR"' EXIT
+
+                aws eks update-kubeconfig \
+                  --name deployguard-cluster \
+                  --region eu-west-2 \
+                  --kubeconfig "$KUBECONFIG"
+
+                echo "=== Verify Kubernetes connectivity ==="
+
+                kubectl --request-timeout=20s \
+                  get pods -n deployguard
+
+                echo "=== Test permitted deployment access ==="
+
+                kubectl --request-timeout=20s \
+                  auth can-i patch deployment/deployguard \
+                  -n deployguard
+
+                echo "=== Test prohibited secret access ==="
+
+                RESULT=$(kubectl --request-timeout=20s \
+                  auth can-i get secrets \
+                  -n deployguard || true)
+
+                if [ "$RESULT" != "no" ]; then
+                  echo "ERROR: Expected secret access denial"
+                  exit 1
+                fi
+
+                echo "PASS: Direct secret access denied"
+
+                echo "=== Test cross-namespace restrictions ==="
+
+                RESULT=$(kubectl --request-timeout=20s \
+                  auth can-i patch deployments \
+                  -n kube-system || true)
+
+                if [ "$RESULT" != "no" ]; then
+                  echo "ERROR: Expected kube-system access denial"
+                  exit 1
+                fi
+
+                echo "PASS: kube-system modification denied"
+
+                echo "=== ALL VERIFICATION CHECKS PASSED ==="

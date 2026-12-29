@@ -333,3 +333,207 @@ stages:
                 echo "PASS: kube-system modification denied"
 
                 echo "=== ALL VERIFICATION CHECKS PASSED ==="
+
+  - stage: Deploy
+    displayName: 'Automated EKS Deployment'
+    dependsOn:
+      - Publish
+      - EKSAuthentication
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    lockBehavior: runLatest
+    jobs:
+      - deployment: DeployEKS
+        displayName: 'Deploy verified image to EKS'
+        environment: 'deployguard-eks'
+        timeoutInMinutes: 20
+        pool:
+          name: 'DeployGuard-EKS-Agents'
+        variables:
+          publishedDigest: $[ stageDependencies.Publish.PublishDocker.outputs['PublishImage.publishedDigest'] ]
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: none
+                - checkout: none
+                - task: AWSShellScript@1
+                  displayName: 'Deploy, verify and rollback if required'
+                  env:
+                    PUBLISHED_DIGEST: $(publishedDigest)
+                  inputs:
+                    awsCredentials: 'deployguard-eks-oidc'
+                    regionName: 'eu-west-2'
+                    scriptType: 'inline'
+                    inlineScript: |
+                      set -euo pipefail
+                      export PATH="/snap/bin:/usr/local/bin:$PATH"
+                      export AWS_EC2_METADATA_DISABLED=true AWS_PAGER=""
+                      NAMESPACE=deployguard
+                      DEPLOYMENT=deployguard
+                      CLUSTER=deployguard-cluster
+                      REGION=eu-west-2
+                      REPOSITORY=676206908382.dkr.ecr.eu-west-2.amazonaws.com/deployguard
+
+                      if [[ ! "${PUBLISHED_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                        echo "ERROR: Missing or invalid published digest"
+                        exit 1
+                      fi
+                      NEW_IMAGE="$REPOSITORY@$PUBLISHED_DIGEST"
+                      echo "Target image: $NEW_IMAGE"
+
+                      ROLE_ARN=$(aws sts get-caller-identity --query Arn --output text)
+                      case "$ROLE_ARN" in
+                        arn:aws:sts::676206908382:assumed-role/DeployGuardAzureDevOpsEKSRole/*)
+                          echo "Correct deployment role verified" ;;
+                        *) echo "ERROR: Unexpected AWS identity"; exit 1 ;;
+                      esac
+
+                      command -v kubectl
+                      command -v curl
+                      command -v python3
+                      umask 077
+                      TEMP_DIR=$(mktemp -d)
+                      export KUBECONFIG="$TEMP_DIR/config"
+                      FORWARD_PID=""
+
+                      stop_forward() {
+                        if [[ -n "$FORWARD_PID" ]]; then
+                          kill "$FORWARD_PID" 2>/dev/null || true
+                          wait "$FORWARD_PID" 2>/dev/null || true
+                          FORWARD_PID=""
+                        fi
+                      }
+
+                      cleanup() {
+                        stop_forward
+                        rm -rf "$TEMP_DIR"
+                      }
+                      trap cleanup EXIT
+
+                      aws eks update-kubeconfig --name "$CLUSTER" \
+                        --region "$REGION" --kubeconfig "$KUBECONFIG"
+
+                      current_image() {
+                        kubectl -n "$NAMESPACE" --request-timeout=20s \
+                          get deployment "$DEPLOYMENT" \
+                          -o jsonpath='{.spec.template.spec.containers[?(@.name=="deployguard")].image}'
+                      }
+
+                      patch_image() {
+                        local PATCH
+                        PATCH=$(python3 -c '
+                      import json, sys
+                      print(json.dumps([
+                          {"op": "test", "path": "/spec/template/spec/containers/0/name", "value": "deployguard"},
+                          {"op": "test", "path": "/spec/template/spec/containers/0/image", "value": sys.argv[1]},
+                          {"op": "replace", "path": "/spec/template/spec/containers/0/image", "value": sys.argv[2]}
+                      ]))
+                      ' "$1" "$2") || return 1
+                        kubectl -n "$NAMESPACE" --request-timeout=20s \
+                          patch deployment "$DEPLOYMENT" --type=json -p "$PATCH"
+                      }
+
+                      verify_health() {
+                        local PORT="" STATUS ENDPOINT ATTEMPT
+                        stop_forward
+                        kubectl -n "$NAMESPACE" port-forward --address 127.0.0.1 \
+                          service/deployguard-service :80 \
+                          > "$TEMP_DIR/port-forward.log" 2>&1 &
+                        FORWARD_PID=$!
+
+                        for ATTEMPT in $(seq 1 30); do
+                          PORT=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) -> .*/\1/p' "$TEMP_DIR/port-forward.log" | head -n 1) || {
+                            stop_forward
+                            return 1
+                          }
+                          [[ -n "$PORT" ]] && break
+                          kill -0 "$FORWARD_PID" 2>/dev/null || break
+                          sleep 1
+                        done
+                        if [[ -z "$PORT" ]]; then
+                          cat "$TEMP_DIR/port-forward.log"
+                          stop_forward
+                          return 1
+                        fi
+
+                        for ENDPOINT in healthz readyz; do
+                          STATUS=$(curl --silent --show-error --connect-timeout 3 --max-time 5 \
+                            --output /dev/null --write-out '%{http_code}' \
+                            "http://127.0.0.1:$PORT/$ENDPOINT") || {
+                              stop_forward
+                              return 1
+                            }
+                          if [[ "$STATUS" != 200 ]]; then
+                            echo "ERROR: /$ENDPOINT returned HTTP $STATUS"
+                            stop_forward
+                            return 1
+                          fi
+                          echo "PASS: /$ENDPOINT returned HTTP 200"
+                        done
+                        stop_forward
+                        return 0
+                      }
+
+                      verify_rollout() {
+                        local ACTUAL_IMAGE
+                        kubectl -n "$NAMESPACE" rollout status deployment/"$DEPLOYMENT" \
+                          --timeout=180s || return 1
+                        ACTUAL_IMAGE=$(current_image) || return 1
+                        if [[ "$ACTUAL_IMAGE" != "$1" ]]; then
+                          echo "ERROR: Unexpected deployment image"
+                          return 1
+                        fi
+                        verify_health || return 1
+                      }
+
+                      PREVIOUS_IMAGE=$(current_image)
+                      case "$PREVIOUS_IMAGE" in
+                        "$REPOSITORY":*|"$REPOSITORY"@sha256:*)
+                          echo "Previous image: $PREVIOUS_IMAGE" ;;
+                        *) echo "ERROR: Unexpected existing image"; exit 1 ;;
+                      esac
+
+                      echo "=== Verify healthy baseline ==="
+                      verify_rollout "$PREVIOUS_IMAGE"
+
+                      if [[ "$PREVIOUS_IMAGE" == "$NEW_IMAGE" ]]; then
+                        echo "Target image is already deployed and healthy"
+                        exit 0
+                      fi
+
+                      echo "=== Start rolling deployment ==="
+                      if patch_image "$PREVIOUS_IMAGE" "$NEW_IMAGE" && verify_rollout "$NEW_IMAGE"; then
+                        kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" || true
+                        kubectl -n "$NAMESPACE" get pods || true
+                        echo "DEPLOYMENT SUCCESSFUL"
+                        echo "Deployed image: $NEW_IMAGE"
+                        exit 0
+                      fi
+
+                      echo "ERROR: Deployment verification failed"
+                      LIVE_IMAGE=$(current_image) || {
+                        echo "CRITICAL: Cannot determine image; manual intervention required"
+                        exit 1
+                      }
+                      if [[ "$LIVE_IMAGE" == "$PREVIOUS_IMAGE" ]]; then
+                        echo "Previous image remains configured"
+                        if verify_rollout "$PREVIOUS_IMAGE"; then
+                          echo "Previous application health verified"
+                        else
+                          echo "CRITICAL: Previous application is unhealthy"
+                        fi
+                        exit 1
+                      fi
+                      if [[ "$LIVE_IMAGE" != "$NEW_IMAGE" ]]; then
+                        echo "CRITICAL: Unexpected image change; automatic rollback stopped"
+                        exit 1
+                      fi
+
+                      echo "=== Restore previous application image ==="
+                      if patch_image "$NEW_IMAGE" "$PREVIOUS_IMAGE" && verify_rollout "$PREVIOUS_IMAGE"; then
+                        echo "ROLLBACK SUCCESSFUL"
+                        echo "Previous application restored"
+                      else
+                        echo "CRITICAL: ROLLBACK FAILED; manual intervention required"
+                      fi
+                      exit 1

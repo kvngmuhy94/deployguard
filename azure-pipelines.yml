@@ -76,69 +76,37 @@ stages:
             displayName: 'Container smoke testing'
 
           - bash: |
-              set -e
+              set -euo pipefail
 
-              scan_dir=$(mktemp -d)
-              trap 'rm -rf "$scan_dir"' EXIT
+              ARTIFACT_DIR="$(Build.ArtifactStagingDirectory)/scanned-image"
 
-              docker save $(imageName):$(imageTag) -o "$scan_dir/image.tar"
+              mkdir -p "$ARTIFACT_DIR"
+
+              docker save \
+                "$(imageName):$(imageTag)" \
+                -o "$ARTIFACT_DIR/image.tar"
 
               docker run --rm \
-                -v "$scan_dir:/scan:ro" \
+                -v "$ARTIFACT_DIR:/scan:ro" \
                 aquasec/trivy:0.77.0 image \
                 --input /scan/image.tar \
                 --scanners vuln \
                 --severity HIGH,CRITICAL \
                 --exit-code 1 \
                 --timeout 10m
-            displayName: 'Trivy container security scan'
 
+              cd "$ARTIFACT_DIR"
+              sha256sum image.tar > image.tar.sha256
 
-          - task: AWSCLI@1
-            displayName: 'Verify AWS OIDC authentication'
+            displayName: 'Scan and save Docker image'
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish scanned container artifact'
             condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
             inputs:
-              awsCredentials: 'deployguard-aws-oidc'
-              regionName: 'eu-west-2'
-              awsCommand: 'sts'
-              awsSubCommand: 'get-caller-identity'
-
-
-          - task: AWSShellScript@1
-            displayName: 'Publish Docker image to Amazon ECR'
-            condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
-            inputs:
-              awsCredentials: 'deployguard-aws-oidc'
-              regionName: 'eu-west-2'
-              scriptType: 'inline'
-              inlineScript: |
-                set -euo pipefail
-
-                REGISTRY="676206908382.dkr.ecr.eu-west-2.amazonaws.com"
-                IMAGE_URI="$REGISTRY/$(imageName):$(imageTag)"
-
-                echo "Authenticating with Amazon ECR..."
-
-                aws ecr get-login-password --region eu-west-2 \
-                  | docker login --username AWS --password-stdin "$REGISTRY"
-
-                trap 'docker logout "$REGISTRY"' EXIT
-
-                echo "Tagging Docker image..."
-                docker tag "$(imageName):$(imageTag)" "$IMAGE_URI"
-
-                echo "Publishing Docker image..."
-                docker push "$IMAGE_URI"
-
-                echo "Verifying published image..."
-                aws ecr describe-images \
-                  --repository-name "$(imageName)" \
-                  --image-ids imageTag="$(imageTag)" \
-                  --region eu-west-2
-
-                echo "Image successfully published: $IMAGE_URI"
-
-
+              targetPath: '$(Build.ArtifactStagingDirectory)/scanned-image'
+              artifact: 'scanned-image'
+              publishLocation: 'pipeline'
 
   - stage: Infrastructure
     displayName: 'Terraform Validation'
@@ -167,11 +135,96 @@ stages:
                 hashicorp/terraform:1.17.3 \
                 validate
             displayName: 'Validate Terraform infrastructure'
+  -  stage: Publish
+     displayName: 'Secure ECR Image Publishing'
+     dependsOn:
+      - Build
+      - Infrastructure
+     condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+     jobs:
+      - job: PublishDocker
+        displayName: 'Publish verified container image'
+
+        steps:
+          - checkout: none
+
+          - download: current
+            artifact: scanned-image
+            displayName: 'Download scanned container image'
+
+          - bash: |
+              set -euo pipefail
+
+              cd "$(Pipeline.Workspace)/scanned-image"
+
+              sha256sum --check image.tar.sha256
+
+              docker load -i image.tar
+
+              docker image inspect \
+                "$(imageName):$(imageTag)" \
+                --format '{{.Id}}'
+
+              echo "Scanned image restored successfully"
+
+            displayName: 'Verify and restore scanned image'
+
+          - task: AWSShellScript@1
+            name: PublishImage
+            displayName: 'Publish verified image using AWS OIDC'
+
+            inputs:
+              awsCredentials: 'deployguard-aws-oidc'
+              regionName: 'eu-west-2'
+              scriptType: 'inline'
+
+              inlineScript: |
+                set -euo pipefail
+
+                export AWS_PAGER=""
+
+                REGISTRY="676206908382.dkr.ecr.eu-west-2.amazonaws.com"
+                IMAGE_URI="$REGISTRY/$(imageName):$(imageTag)"
+
+                aws sts get-caller-identity
+
+                aws ecr get-login-password \
+                  --region eu-west-2 \
+                  | docker login \
+                    --username AWS \
+                    --password-stdin "$REGISTRY"
+
+                trap 'docker logout "$REGISTRY"' EXIT
+
+                docker tag \
+                  "$(imageName):$(imageTag)" \
+                  "$IMAGE_URI"
+
+                docker push "$IMAGE_URI"
+
+                DIGEST=$(aws ecr describe-images \
+                  --repository-name "$(imageName)" \
+                  --image-ids imageTag="$(imageTag)" \
+                  --region eu-west-2 \
+                  --query 'imageDetails[0].imageDigest' \
+                  --output text)
+
+                if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  echo "ERROR: Invalid image digest"
+                  exit 1
+                fi
+
+                echo "Published image: $IMAGE_URI"
+                echo "Verified digest: $DIGEST"
+
+                echo "##vso[task.setvariable variable=publishedDigest;isOutput=true]$DIGEST"
+
+                echo "ECR IMAGE PUBLISHING PASSED"
   - stage: EKSAuthentication
     displayName: 'EKS Authentication Verification'
     dependsOn:
-      - Build
-      - Infrastructure
+      - Publish
     condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
     jobs:
 
